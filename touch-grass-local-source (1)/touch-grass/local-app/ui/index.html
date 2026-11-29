@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://cdn.auth0.com; connect-src 'self' https://*.auth0.com; frame-src https://*.auth0.com; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'">
   <meta name="theme-color" content="#f8f7f0">
   <meta name="description" content="Set a study timer, then take an outdoor photo break. Your study history and nature journal stay on this device.">
   <link rel="icon" href="assets/icon-192.png">
@@ -27,7 +27,9 @@
         <a href="#journal" data-view="journal"><i class="icon icon-book-open" aria-hidden="true"></i>Journal</a>
         <a href="#guide" data-view="guide"><i class="icon icon-leaf" aria-hidden="true"></i>Field guide</a>
       </nav>
-      <span class="offline-status"><i class="icon icon-check" aria-hidden="true"></i>On device</span>
+      <div class="account-controls" id="account-controls" aria-live="polite">
+        <span class="offline-status"><i class="icon icon-check" aria-hidden="true"></i>On device</span>
+      </div>
     </div>
   </header>
   <main id="main" class="container main" tabindex="-1"></main>
@@ -44,6 +46,7 @@
   <input type="file" id="camera-input" accept="image/*" capture="environment" hidden>
   <div class="sr-only" id="announcer" role="status"></div>
   <noscript><p class="container">Enable JavaScript to open your quest and journal.</p></noscript>
+  <script src="config.js"></script>
   <script src="app.js" type="module"></script>
 </body>
 </html>

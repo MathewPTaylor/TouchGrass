@@ -45,6 +45,10 @@ h1, h2, h3 { font-family: var(--serif); font-weight: 550; line-height: 1.05; let
 .offline-status { justify-self: end; display: inline-flex; align-items: center; gap: .46rem; background: transparent; border: 1px solid #dbe2cf; min-height: 2.15rem; border-radius: 100px; padding: .3rem .68rem; color: #3e6240; font-weight: 650; font-size: .79rem; white-space: nowrap; }
 .offline-status:hover { background: #eef0e3; }
 .offline-status .icon { font-size: .94rem; }
+.account-controls { justify-self: end; display: flex; align-items: center; gap: .55rem; }
+.account-controls .button { min-height: 2.15rem; padding: .3rem .68rem; font-size: .79rem; }
+.account-name { max-width: 12rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: .82rem; font-weight: 650; }
+.sync-status { color: var(--muted); font-size: .76rem; white-space: nowrap; }
 .main { min-height: 70dvh; padding-block: 2.85rem 3.85rem; }
 .main:focus { outline: none; }
 .page-head { margin-bottom: 1.75rem; }
@@ -284,4 +288,6 @@ body:has(.modal[open]) { overflow: hidden; }
   .nav { gap: .1rem; }
   .nav a { font-size: .76rem; gap: .19rem; padding-inline: .28rem; }
   .nav .icon { font-size: .8rem; }
+  .sync-status { display: none; }
+  .account-name { max-width: 5rem; }
 }

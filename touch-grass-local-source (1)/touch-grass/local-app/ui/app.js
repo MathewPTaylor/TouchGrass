@@ -2,6 +2,7 @@ import { challenges, species, samples, dateKey, dayFromKey, breakTargets } from 
 import { readEntries, putEntry, removeEntry } from './journal.js';
 import { classifyPhoto, preparePhoto, readPhoto } from './recognition.js';
 import { presets, initialStudy, parseMinutes, beginStudy, advanceStudy, remainingStudy, pauseStudy, resumeStudy, endStudy, completeBreak, changeBreakTarget, clockText } from './study.js';
+import { accountInfo, apiAudio, apiJSON, encodePhoto, initializeAccount, isSignedIn, signIn, signOut } from './account.js';
 
 const main = document.querySelector('#main');
 const modal = document.querySelector('#modal');
@@ -13,6 +14,7 @@ const fullDate = new Intl.DateTimeFormat('en', { weekday: 'long', month: 'long',
 const shortDate = new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric' });
 const sessionDate = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' });
 const studyKey = 'touch-grass-study-v1';
+const deletedEntriesKey = 'touch-grass-deleted-entries-v1';
 const device = window.touchGrassAndroid || window.touchGrass;
 const markupEntities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const filters = ['All', 'Plants', 'Birds', 'Insects', 'Fungi'];
@@ -34,6 +36,14 @@ let focusedFrom;
 let openPanel;
 let storageFailed = false;
 let retrying = false;
+let cloudStatus = '';
+let cloudTimer;
+let cloudQueue = Promise.resolve();
+let account = accountInfo();
+let sprigLoading = false;
+let sprigError = '';
+let sprigAudio;
+let sprigAudioUrl;
 
 function loadStudy() {
   try {
@@ -43,6 +53,27 @@ function loadStudy() {
     // Use the default settings when there is no readable study history.
   }
   return initialStudy();
+}
+
+function deletedEntryIds() {
+  try {
+    const value = JSON.parse(localStorage.getItem(deletedEntriesKey) || '[]');
+    return Array.isArray(value) ? value.filter((id) => typeof id === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function markEntryDeleted(id) {
+  const deleted = new Set(deletedEntryIds());
+  deleted.add(id);
+  localStorage.setItem(deletedEntriesKey, JSON.stringify([...deleted].slice(-500)));
+}
+
+function unmarkEntryDeleted(id) {
+  const deleted = deletedEntryIds();
+  if (!deleted.includes(id)) return;
+  localStorage.setItem(deletedEntriesKey, JSON.stringify(deleted.filter((item) => item !== id)));
 }
 
 function escapeMarkup(value) {
@@ -55,6 +86,7 @@ function scheduleReminder(current) {
 
 function saveStudy(next) {
   if (next === study) return false;
+  next = { ...next, updatedAt: Date.now() };
   try {
     localStorage.setItem(studyKey, JSON.stringify(next));
   } catch {
@@ -63,10 +95,16 @@ function saveStudy(next) {
   }
 
   const previous = study.current;
+  if (previous?.phase === 'break' &&
+      (next.current?.phase !== 'break' || next.current.id !== previous.id || next.current.category !== previous.category)) {
+    stopSprigAudio();
+    sprigError = '';
+  }
   study = next;
   studyError = '';
   if (previous && (!study.current || study.current.phase === 'paused')) device?.cancelReminder(previous.id);
   if (study.current?.phase === 'running' && study.current.deadline !== previous?.deadline) scheduleReminder(study.current);
+  queueCloudSync();
   return true;
 }
 
@@ -132,7 +170,7 @@ function card(entry) {
       ${badge(category.group, category.icon)}
     </span>
     <span class="entry-copy">
-      <strong>${entry.state === 'complete' || entry.state === 'example' ? detail.name : category.name + ' quest'}</strong>
+      <strong>${entry.state === 'complete' || entry.state === 'example' ? escapeMarkup(entry.speciesName || detail.name) : category.name + ' quest'}</strong>
       <span class="entry-note">${status}</span>
     </span>
   </button>`;
@@ -199,6 +237,11 @@ function timerMarkup(current) {
 function breakMarkup(current) {
   const quest = challenges[current.category];
   const saved = entries.find((entry) => entry.id === 'study-' + current.id);
+  const sprigVoice = account.health?.elevenLabsEnabled
+    ? account.user
+      ? button(sprigLoading ? 'Preparing Sprig...' : 'Hear Sprig', 'speak-quest', 'sparkles', 'tertiary', sprigLoading)
+      : '<span class="break-note">Sign in to hear Sprig read this quest.</span>'
+    : '';
   return `${header('Focus session complete', 'Time to <em>step outside.</em>', 'Take a short break and photograph something you find in nature.', 'check')}
     <section class="quest break-hero" aria-labelledby="break-title">
       ${quest.image ? `<img class="quest-photo" src="${cover(quest.image)}" alt="" fetchpriority="high">` : ''}
@@ -212,10 +255,12 @@ function breakMarkup(current) {
         <div class="break-actions">
           ${button(saved ? 'Continue photo check' : 'Start photo break', 'break-photo', 'camera')}
           ${saved ? '' : button('Choose another quest', 'new-quest', 'refresh-cw', 'tertiary')}
+          ${sprigVoice}
           ${button('Skip this break', 'skip-break', null, 'tertiary')}
         </div>
       </div>
     </section>
+    ${sprigError ? '<p class="notice error" role="status">' + escapeMarkup(sprigError) + '</p>' : ''}
     ${studyError ? '<p class="notice error" role="status">' + studyError + '</p>' : ''}
     <p class="break-note">${icon('lightbulb')} ${quest.tip}</p>`;
 }
@@ -285,6 +330,155 @@ function render() {
     if (link.dataset.view === view) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
+  renderAccount();
+}
+
+function renderAccount() {
+  const controls = document.querySelector('#account-controls');
+  if (!controls) return;
+  if (!account.configured) {
+    controls.innerHTML = '<span class="offline-status"><i class="icon icon-check" aria-hidden="true"></i>On device</span>';
+    return;
+  }
+  const status = cloudStatus || (account.user ? 'Signed in' : 'Cloud ready');
+  controls.innerHTML = (account.user
+    ? '<span class="account-name">' + escapeMarkup(account.user.name || account.user.email || 'Signed in') + '</span>' +
+      button('Sign out', 'sign-out', null, 'secondary')
+    : button('Sign in', 'sign-in', null, 'secondary')) +
+    '<span class="sync-status" role="status">' + escapeMarkup(status) + '</span>';
+}
+
+function stopSprigAudio() {
+  const player = sprigAudio;
+  const url = sprigAudioUrl;
+  sprigAudio = undefined;
+  sprigAudioUrl = undefined;
+  player?.pause();
+  if (url) URL.revokeObjectURL(url);
+}
+
+function releaseSprigAudio(player, url) {
+  if (sprigAudio === player) {
+    sprigAudio = undefined;
+    sprigAudioUrl = undefined;
+  }
+  URL.revokeObjectURL(url);
+}
+
+async function speakQuest() {
+  const current = study.current;
+  if (current?.phase !== 'break' || sprigLoading) return;
+
+  const quest = challenges[current.category];
+  const text = `Hi, I'm Sprig. Your focus session is complete. ${questTitle(quest, false)} ${quest.description} Here's a tip: ${quest.tip}`;
+  sprigLoading = true;
+  sprigError = '';
+  stopSprigAudio();
+  render();
+
+  let audioUrl;
+  try {
+    const audioBlob = await apiAudio('/api/speech', {
+      method: 'POST',
+      body: JSON.stringify({ text }),
+    });
+    if (!isSignedIn() || study.current?.id !== current.id ||
+        study.current?.category !== current.category || view !== 'study') {
+      return;
+    }
+
+    audioUrl = URL.createObjectURL(audioBlob);
+    const player = new Audio(audioUrl);
+    sprigAudio = player;
+    sprigAudioUrl = audioUrl;
+    player.addEventListener('ended', () => releaseSprigAudio(player, audioUrl), { once: true });
+    player.addEventListener('error', () => releaseSprigAudio(player, audioUrl), { once: true });
+    await player.play();
+  } catch (error) {
+    if (audioUrl) {
+      if (sprigAudioUrl === audioUrl) stopSprigAudio();
+      else URL.revokeObjectURL(audioUrl);
+    }
+    sprigError = 'Sprig could not read this quest: ' + (error instanceof Error ? error.message : 'audio playback failed.');
+  } finally {
+    sprigLoading = false;
+    render();
+  }
+}
+
+function photoToBase64(value) {
+  return encodePhoto(value);
+}
+
+function restorePhoto(entry) {
+  if (!entry.photoBase64) return entry;
+  const bytes = Uint8Array.from(atob(entry.photoBase64), (character) => character.charCodeAt(0));
+  const { photoBase64: _photoBase64, ...rest } = entry;
+  return { ...rest, photo: new Blob([bytes], { type: 'image/jpeg' }) };
+}
+
+function mergeStudies(local, remote) {
+  if (!remote) return local;
+  const newest = (remote.updatedAt || 0) > (local.updatedAt || 0) ? remote : local;
+  const sessions = new Map();
+  for (const session of [...(local.sessions || []), ...(remote.sessions || [])]) {
+    const previous = sessions.get(session.id);
+    if (!previous || (session.finishedAt || 0) >= (previous.finishedAt || 0)) sessions.set(session.id, session);
+  }
+  return { ...newest, sessions: [...sessions.values()].sort((a, b) => b.finishedAt - a.finishedAt) };
+}
+
+async function syncFromCloud() {
+  cloudStatus = 'Syncing…';
+  renderAccount();
+  const remote = await apiJSON('/api/sync');
+  const localEntries = await readEntries();
+  const deletedIds = new Set(deletedEntryIds());
+  const remoteEntries = remote.entries.map(restorePhoto).filter((entry) => !deletedIds.has(entry.id));
+  const mergedEntries = new Map(localEntries.map((entry) => [entry.id, entry]));
+  for (const entry of remoteEntries) {
+    const previous = mergedEntries.get(entry.id);
+    if (!previous || entry.savedAt > previous.savedAt) mergedEntries.set(entry.id, entry);
+  }
+  const localById = new Map(localEntries.map((entry) => [entry.id, entry]));
+  for (const entry of mergedEntries.values()) {
+    await putEntry(entry, localById.get(entry.id)?.savedAt);
+  }
+  saveStudy(mergeStudies(study, remote.study));
+  clearTimeout(cloudTimer);
+  await refreshEntries();
+  await sendCloudSnapshot();
+  cloudStatus = 'Synced';
+  renderAccount();
+}
+
+async function sendCloudSnapshot() {
+  if (!isSignedIn()) return;
+  const localEntries = await readEntries();
+  const entriesWithPhotos = await Promise.all(localEntries.map(async (entry) => ({
+    ...entry,
+    ...(entry.photo ? { photoBase64: await photoToBase64(entry.photo) } : {}),
+  })));
+  const deletedIds = deletedEntryIds();
+  await apiJSON('/api/sync', {
+    method: 'PUT',
+    body: JSON.stringify({ study, entries: entriesWithPhotos, deletedIds }),
+  });
+  for (const id of deletedIds) unmarkEntryDeleted(id);
+}
+
+function queueCloudSync() {
+  if (!isSignedIn()) return;
+  clearTimeout(cloudTimer);
+  cloudTimer = setTimeout(() => {
+    cloudStatus = 'Syncing…';
+    renderAccount();
+    cloudQueue = cloudQueue.then(sendCloudSnapshot).then(() => {
+      cloudStatus = 'Synced';
+    }).catch((error) => {
+      cloudStatus = 'Sync failed: ' + error.message;
+    }).finally(renderAccount);
+  }, 500);
 }
 
 async function refreshEntries() {
@@ -319,6 +513,7 @@ function updateToday() {
 
 function changeView(focus = false) {
   const next = location.hash.slice(1);
+  if (next !== 'study') stopSprigAudio();
   view = ['journal', 'guide', 'history'].includes(next) ? next : 'study';
   updateToday();
   render();
@@ -365,19 +560,28 @@ function detailMarkup(detail) {
 
 function showDiscovery(entry, justSaved = false) {
   const detail = detailFor(entry);
+  const displayName = entry.speciesName || detail.name;
   const kicker = entry.state === 'example' ? 'Field guide example' : entry.demo ? 'Demo discovery' :
     justSaved ? 'Challenge complete' : formatDay(entry.date) + ' discovery';
   const identification = entry.demo ? 'You tried the quest with a sample image. Sample photos leave your outdoor break open.' :
     entry.method === 'confirmed' ? 'Category confirmed by you.' :
+    entry.method === 'gemini' ? entry.speciesName
+      ? 'Gemini suggests this species as a possible match.'
+      : 'Gemini matched the requested category; review the photo yourself.' :
     entry.speciesId && entry.state !== 'example' ? 'Possible species match based on this photo.' :
     entry.state === 'complete' ? 'Identified to category.' : '';
+  const onlineError = entry.onlineError ?
+    '<div class="notice error">Gemini was unavailable: ' + escapeMarkup(entry.onlineError) + ' The offline result is still saved.</div>' : '';
+  const speciesNote = entry.scientificName ? '<p class="scientific">' + escapeMarkup(entry.scientificName) + '</p>' : '';
+  const reason = entry.identificationReason ? '<div class="notice">' + escapeMarkup(entry.identificationReason) + '</div>' : '';
   // The modal owns its image URL because journal refreshes can replace the underlying entry objects.
   if (entry.photo) {
     clearDialogPhoto();
     dialogPhotoUrl = URL.createObjectURL(entry.photo);
   }
-  showDialog(dialogFrame(kicker, detail.name,
-    detailMarkup(detail) + (identification ? '<div class="notice">' + identification + '</div>' : '') +
+  showDialog(dialogFrame(kicker, escapeMarkup(displayName),
+    speciesNote + detailMarkup(detail) + (identification ? '<div class="notice">' + identification + '</div>' : '') +
+    reason + onlineError +
     (justSaved ? '<div class="actions">' + button('Open journal', 'open-journal', 'book-open') + '</div>' : ''),
     entry.photo ? dialogPhotoUrl : imageFor(entry)), 'detail');
 }
@@ -404,10 +608,17 @@ function showCapture(message = '', live = false) {
   const quest = challenges[flow.category];
   const finder = live ? '<video id="camera-video" autoplay playsinline muted aria-label="Camera preview"></video>' :
     '<div class="viewfinder-placeholder">' + icon(quest.icon) + '</div><div class="viewfinder-corners"></div>';
+  const gemini = account.user && account.health?.geminiEnabled && !flow.demo
+    ? '<div class="dialog-subaction">' +
+      button(flow.useGemini ? 'Gemini second opinion on' : 'Ask Gemini too', 'toggle-gemini', 'sparkles', 'tertiary') +
+      (flow.useGemini ? '<p class="notice">The photo will be sent securely to this app’s backend and Google Gemini. The offline check still runs.</p>' : '') +
+      '</div>'
+    : '';
   showDialog(dialogFrame('Photo challenge', questTitle(quest, false),
     `<p>${quest.description}</p>
     <div class="viewfinder">${finder}</div>
     ${message ? '<div class="notice error" role="status">' + message + '</div>' : ''}
+    ${gemini}
     <div class="actions">
       ${button(live ? 'Take photo' : 'Open camera', live ? 'capture' : 'camera', 'camera')}
       ${button('Choose photo', 'upload', 'image', 'secondary')}
@@ -419,7 +630,7 @@ function showCapture(message = '', live = false) {
 function showProcessing(heading = 'Looking closely…') {
   showDialog(dialogFrame('Photo challenge', heading,
     `<div class="viewfinder">${dialogPhotoUrl ? '<img alt="Your photo" src="' + dialogPhotoUrl + '">' : '<span class="spinner" aria-hidden="true"></span>'}</div>
-    <p role="status">Checking your photo on this device.</p>`), 'working');
+    <p role="status">${flow?.useGemini ? 'Checking on this device, then asking Gemini for a second opinion.' : 'Checking your photo on this device.'}</p>`), 'working');
 }
 
 async function openCamera() {
@@ -486,6 +697,10 @@ function makeEntry(current, state, result) {
     date: current.date,
     category: current.category,
     speciesId: state === 'complete' ? result?.speciesId : undefined,
+    speciesName: state === 'complete' ? result?.speciesName : undefined,
+    scientificName: state === 'complete' ? result?.scientificName : undefined,
+    identificationReason: result?.method === 'gemini' ? result.reason : undefined,
+    onlineError: current.onlineError,
     method: result?.method,
     best: result?.best,
     photo: current.photo,
@@ -497,6 +712,8 @@ function makeEntry(current, state, result) {
 
 async function persist(entry, previous, announce = true) {
   const saved = await putEntry(entry, previous);
+  if (saved) unmarkEntryDeleted(entry.id);
+  if (saved) queueCloudSync();
   if (announce) {
     await refreshEntries();
     channel?.postMessage('update');
@@ -528,7 +745,13 @@ function showReview(state, result = {}, saved) {
   }
   const extra = saved && saved.photo === flow.photo && saved.state !== 'complete' ? '<div class="dialog-subaction">' +
     button('Discard photo', 'discard', null, 'tertiary') + '</div>' : '';
-  showDialog(dialogFrame('Photo challenge', title, `<p>${copy}</p><div class="actions">${actions}</div>${extra}`, dialogPhotoUrl), state);
+  const errorNotes = [
+    flow.onlineError ? 'Gemini was unavailable: ' + flow.onlineError + ' The offline result is shown.' : '',
+    flow.localError ? 'Offline photo recognition failed: ' + flow.localError : '',
+  ].filter(Boolean);
+  const errorMarkup = errorNotes.map((note) =>
+    '<div class="notice error">' + escapeMarkup(note) + '</div>').join('');
+  showDialog(dialogFrame('Photo challenge', title, `<p>${copy}</p>${errorMarkup}<div class="actions">${actions}</div>${extra}`, dialogPhotoUrl), state);
 }
 
 function storageError() {
@@ -563,19 +786,43 @@ async function finish(current, state, result) {
 async function analyze(current) {
   if (!current?.photo) return;
   showProcessing();
-  let result;
+  let localResult;
+  let localError;
   try {
-    result = await classifyPhoto(current.photo, current.category);
-  } catch {
-    if (flow !== current || !modal.open) return;
+    localResult = await classifyPhoto(current.photo, current.category);
+  } catch (error) {
+    localError = error;
+  }
+  if (flow !== current || !modal.open) return;
+
+  let result = localResult;
+  if (current.useGemini && !current.demo) {
+    try {
+      const onlineResult = await apiJSON('/api/identify', {
+        method: 'POST',
+        body: JSON.stringify({
+          category: current.category,
+          mimeType: current.photo.type || 'image/jpeg',
+          photoBase64: await photoToBase64(current.photo),
+        }),
+      });
+      if (flow !== current || !modal.open) return;
+      if (onlineResult.verdict !== 'uncertain') result = { ...onlineResult, method: 'gemini' };
+    } catch (error) {
+      current.onlineError = error.message;
+    }
+  }
+  if (!result) {
+    current.localError = localError?.message;
     if (current.demo || current.previous) showReview('pending', {}, current.previous);
     else await finish(current, 'pending');
     return;
   }
   if (flow !== current || !modal.open) return;
-  if (result.verdict === 'match') await finish(current, 'complete', { ...result, method: 'model' });
+  if (result.verdict === 'match') await finish(current, 'complete', { ...result, method: result.method || 'model' });
   else {
     const state = result.verdict === 'different' ? 'different' : 'review';
+    result.method = result.method || 'model';
     if (current.previous?.photo === current.photo && current.previous.state === 'pending') await finish(current, state, result);
     else showReview(state, result, current.previous);
   }
@@ -598,6 +845,8 @@ async function discard() {
   if (!current?.previous) return;
   try {
     await removeEntry(current.previous.id, current.previous.savedAt);
+    markEntryDeleted(current.previous.id);
+    queueCloudSync();
     await refreshEntries();
     channel?.postMessage('update');
     if (flow === current && modal.open) modal.close();
@@ -669,6 +918,7 @@ function startStudy() {
 function openBreakPhoto() {
   const current = study.current;
   if (current?.phase !== 'break') return;
+  stopSprigAudio();
   const entry = entries.find((item) => item.id === 'study-' + current.id);
   if (entry) openEntry(entry);
   else resetFlow(dateKey(new Date(current.finishedAt)), current.category, undefined, current.id);
@@ -725,6 +975,9 @@ document.addEventListener('click', (event) => {
     case 'break-photo':
       openBreakPhoto();
       break;
+    case 'speak-quest':
+      speakQuest();
+      break;
     case 'new-quest':
       saveStudy(changeBreakTarget(study, nextCategory(study.current?.category)));
       render();
@@ -763,6 +1016,22 @@ document.addEventListener('click', (event) => {
     case 'save-pending':
       showProcessing('Saving your photo…');
       finish(flow, 'pending');
+      break;
+    case 'toggle-gemini':
+      flow.useGemini = !flow.useGemini;
+      showCapture();
+      break;
+    case 'sign-in':
+      signIn().catch((error) => {
+        cloudStatus = 'Sign-in failed: ' + error.message;
+        renderAccount();
+      });
+      break;
+    case 'sign-out':
+      signOut().catch((error) => {
+        cloudStatus = 'Sign-out failed: ' + error.message;
+        renderAccount();
+      });
       break;
     case 'discard':
       discard();
@@ -812,6 +1081,17 @@ function openBreakReminder() {
 device?.onOpenBreak?.(openBreakReminder);
 window.addEventListener('touch-grass-open-break', openBreakReminder);
 channel?.addEventListener('message', refreshEntries);
+window.addEventListener('touch-grass-account-change', async () => {
+  account = accountInfo();
+  renderAccount();
+  if (!account.user) return;
+  try {
+    await syncFromCloud();
+  } catch (error) {
+    cloudStatus = 'Sync failed: ' + error.message;
+    renderAccount();
+  }
+});
 setInterval(tickStudy, 250);
 setInterval(updateToday, 30000);
 
@@ -819,3 +1099,11 @@ tickStudy();
 changeView();
 scheduleReminder(study.current);
 refreshEntries().then(retryPending);
+initializeAccount().then(() => {
+  account = accountInfo();
+  renderAccount();
+}).catch((error) => {
+  account = accountInfo();
+  cloudStatus = 'Online setup failed: ' + error.message;
+  renderAccount();
+});
