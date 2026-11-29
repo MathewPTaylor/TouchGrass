@@ -1,0 +1,14 @@
+{
+  "name": "touch-grass-study",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "An offline study timer and nature photo journal.",
+  "main": "desktop/main.cjs",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "39.8.5"
+  }
+}
